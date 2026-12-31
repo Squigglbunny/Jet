@@ -37,10 +37,8 @@ export function wrapAngle(a) {
 // by `angle` radians. Quaternion composition keeps gimbal lock away.
 function rotateAboutBodyAxis(quat, axisLocal, angle) {
   if (angle === 0) return;
-  const axis = new THREE.Vector3(axisLocal.x, axisLocal.y, axisLocal.z)
-    .applyQuaternion(quat)
-    .normalize();
-  const dq = new THREE.Quaternion().setFromAxisAngle(axis, angle);
+  // multiply() applies dq in the body frame, so the axis stays local
+  const dq = new THREE.Quaternion().setFromAxisAngle(axisLocal, angle);
   quat.multiply(dq);
 }
 
@@ -50,8 +48,8 @@ function rotateAboutBodyAxis(quat, axisLocal, angle) {
 export class FlightPhysics {
   constructor() {
     this.pos = new THREE.Vector3(0, 1500, 0);
-    this.vel = new THREE.Vector3();
-    this.quat = new THREE.Quaternion(); // identity: nose +z, right +x, down +y
+    this.vel = new THREE.Vector3(0, 0, 150); // start already flying
+    this.quat = new THREE.Quaternion(); // identity: nose +z, up +y
 
     this.mass = TUNABLES.MASS;
     this.gravity = TUNABLES.GRAVITY;
@@ -103,7 +101,8 @@ export class FlightPhysics {
 
     // Angle of attack: between nose and velocity direction
     const cosA = Math.max(-1, Math.min(1, nose.dot(velDir)));
-    const AoA = Math.acos(cosA);
+    // signed: positive when the nose is above the flight path
+    const AoA = Math.atan2(-velDir.dot(downDir), cosA); // downDir is really body UP
 
     // Lift: proportional to airspeed^2, soft falloff past stall angle/speed
     let lift = 0;
@@ -116,9 +115,9 @@ export class FlightPhysics {
       aoaFactor = Math.max(0, 1 - (Math.abs(AoA) - TUNABLES.STALL_ANGLE) / 0.4);
     }
     if (speedFactor > 0 && aoaFactor > 0) {
-      lift = TUNABLES.LIFT_COEF * airspeed * airspeed * Math.cos(AoA) * speedFactor * aoaFactor;
+      lift = TUNABLES.LIFT_COEF * airspeed * airspeed * Math.sin(AoA) * speedFactor * aoaFactor;
       // lift acts perpendicular to velocity, in the plane of velocity and down
-      const dPerp = downDir.clone().sub(downDir.dot(velDir) * velDir);
+      const dPerp = downDir.clone().addScaledVector(velDir, -downDir.dot(velDir));
       if (dPerp.lengthSq() > 1e-6) liftDir.copy(dPerp).normalize();
       else liftDir.copy(downDir).normalize();
     }
@@ -127,8 +126,8 @@ export class FlightPhysics {
 
     // Drag: parasitic (v^2) + induced (L^2 / v^2)
     let drag = TUNABLES.DRAG_PARASITIC * airspeed * airspeed;
-    if (airspeed > 0.001 && lift > 0) {
-      drag += TUNABLES.DRAG_INDUCED_K * lift * lift / airspeed;
+    if (airspeed > 0.001 && lift !== 0) {
+      drag += TUNABLES.DRAG_INDUCED_K * lift * lift / (airspeed * airspeed);
     }
 
     // Airbrake: strong velocity decay, no attitude change
@@ -160,7 +159,7 @@ export class FlightPhysics {
     const a = new THREE.Vector3();
     const thrustAccel = TUNABLES.MAX_THRUST * this.throttle * (boost ? 1.4 : 1);
     a.addScaledVector(nose, thrustAccel); // thrust along nose
-    if (lift > 0) a.addScaledVector(liftDir, lift / this.mass);
+    if (lift !== 0) a.addScaledVector(liftDir, lift / this.mass);
     if (drag > 0 && airspeed > 0.001) a.addScaledVector(velDir, -drag / this.mass);
     a.y -= this.gravity; // gravity (world down)
 
@@ -188,7 +187,8 @@ export class FlightPhysics {
 
     // Stall: nose drops (pitch down tendency) when too slow
     if (this.stall && input.pitch === 0) {
-      pitchRate = -TUNABLES.STALL_DROP;
+      // +X rotation is nose DOWN; stop once well below the horizon
+      pitchRate = this._nose.y > -0.5 ? TUNABLES.STALL_DROP : 0;
     }
 
     let rollRate = 0;
@@ -214,12 +214,12 @@ export class FlightPhysics {
     // follows; Q/E yaw remains for fine alignment on target.
     yawRate += Math.sin(this.rollAngle) * 0.5;
 
-    // Apply rotations (body axes: x=right (pitch), y=down (roll), z=forward (yaw))
+    // Apply rotations (body axes: x (pitch), y=up (yaw), z=forward (roll))
     rotateAboutBodyAxis(this.quat, new THREE.Vector3(1, 0, 0), pitchRate * dt);
     this.pitchAngle = wrapAngle(this.pitchAngle + pitchRate * dt);
-    rotateAboutBodyAxis(this.quat, new THREE.Vector3(0, 1, 0), rollRate * dt);
+    rotateAboutBodyAxis(this.quat, new THREE.Vector3(0, 0, 1), rollRate * dt);
     this.rollAngle = wrapAngle(this.rollAngle + rollRate * dt);
-    rotateAboutBodyAxis(this.quat, new THREE.Vector3(0, 0, 1), yawRate * dt);
+    rotateAboutBodyAxis(this.quat, new THREE.Vector3(0, 1, 0), -yawRate * dt);
   }
 
   // -- getters ---------------------------------------------------------------
