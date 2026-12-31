@@ -1,0 +1,216 @@
+import * as THREE from 'three';
+
+// ---------------------------------------------------------------------------
+// Tunables — feel / physics constants
+// ---------------------------------------------------------------------------
+export const TUNABLES = {
+  MASS: 9000,              // kg
+  GRAVITY: 9.81,          // m/s^2
+  MIN_SPEED: 70,          // m/s — below this the jet is "stalled"
+  STALL_ANGLE: 0.5,       // rad (~28.6°) — max useful AoA before stall
+  PITCH_GAIN: 1.0,        // rad/s per unit pitch input (strong pitch authority)
+  ROLL_GAIN: 3.0,          // rad/s per unit roll input
+  YAW_GAIN: 0.4,           // rad/s per unit yaw input
+  MAX_ROLL: Math.PI,
+  MAX_YAW: Math.PI,
+  ASSIST_BLEND: 2.0,      // strength of roll leveling assist
+  LIFT_COEF: 20,           // lift (N) = LIFT_COEF * v^2 * sin(AoA)
+  DRAG_PARASITIC: 1.4,   // parasitic drag (N) = DRAG_PARASITIC * v^2
+  DRAG_INDUCED_K: 0.02,  // induced drag (N) = K * L^2 / v^2
+  MAX_THRUST: 12,          // m/s^2 of acceleration at full throttle (T/W ~1.2)
+  ENERGY_MAX: 1,
+  ENERGY_MIN: 0.04,
+  ENERGY_BURN: 0.9,       // energy/s consumed while boosting
+  ENERGY_REGEN: 0.12,     // energy/s regenerated when not boosting
+  AIRBRAKE_K: 8.0,        // velocity decay per second while airbraking
+  STALL_DROP: 1.2,        // nose-down tendency (rad/s) while stalled
+};
+
+export function wrapAngle(a) {
+  let x = a;
+  while (x > Math.PI) x -= Math.PI * 2;
+  while (x < -Math.PI) x += Math.PI * 2;
+  return x;
+}
+
+// Rotate `quat` about the body-frame axis `axisLocal` (x=right, y=down, z=forward)
+// by `angle` radians. Quaternion composition keeps gimbal lock away.
+function rotateAboutBodyAxis(quat, axisLocal, angle) {
+  if (angle === 0) return;
+  const axis = new THREE.Vector3(axisLocal.x, axisLocal.y, axisLocal.z)
+    .applyQuaternion(quat)
+    .normalize();
+  const dq = new THREE.Quaternion().setFromAxisAngle(axis, angle);
+  quat.multiply(dq);
+}
+
+// ---------------------------------------------------------------------------
+// FlightPhysics — pure flight model (forces in, state updated)
+// ---------------------------------------------------------------------------
+export class FlightPhysics {
+  constructor() {
+    this.pos = new THREE.Vector3(0, 1500, 0);
+    this.vel = new THREE.Vector3();
+    this.quat = new THREE.Quaternion(); // identity: nose +z, right +x, down +y
+
+    this.mass = TUNABLES.MASS;
+    this.gravity = TUNABLES.GRAVITY;
+
+    // control state
+    this.throttle = 0.5;
+    this.afterburnerOn = false;
+    this.energy = TUNABLES.ENERGY_MAX;
+    this.assistRoll = true; // toggle with R
+
+    // diagnostics
+    this.stall = false;
+    this.rollAngle = 0; // current bank, rad
+    this.pitchAngle = 0; // current pitch, rad
+    this.gLoad = 1; // current g-force (internal)
+
+    // cached scratch vectors
+    this._nose = new THREE.Vector3(0, 0, 1);
+    this._velDir = new THREE.Vector3();
+    this._downDir = new THREE.Vector3();
+    this._liftDir = new THREE.Vector3();
+  }
+
+  // -- input handling ------------------------------------------------------
+
+  setInput(pitch, roll, yaw, afterburner, airbrake) {
+    this._input = { pitch, roll, yaw, afterburner, airbrake };
+  }
+
+  getInput() {
+    return this._input || { pitch: 0, roll: 0, yaw: 0, afterburner: false, airbrake: false };
+  }
+
+  // -- main update ----------------------------------------------------------
+
+  update(dt, input) {
+    dt = Math.min(dt, 0.05); // clamp for stability
+    this.setInput(input.pitch, input.roll, input.yaw, input.afterburner, input.airbrake);
+    this.updateControls(dt);
+
+    // --- aerodynamic state ------------------------------------------------
+    const vel = this.vel;
+    const airspeed = vel.length();
+    const nose = this._nose.set(0, 0, 1).applyQuaternion(this.quat).normalize();
+    const velDir = this._velDir;
+    if (airspeed > 0.001) velDir.copy(vel).divideScalar(airspeed);
+    else velDir.set(0, 0, 1);
+    const downDir = this._downDir.set(0, 1, 0).applyQuaternion(this.quat).normalize();
+
+    // Angle of attack: between nose and velocity direction
+    const cosA = Math.max(-1, Math.min(1, nose.dot(velDir)));
+    const AoA = Math.acos(cosA);
+
+    // Lift: proportional to airspeed^2, zeroed beyond the stall angle
+    let lift = 0;
+    let liftDir = this._liftDir.set(0, 0, 1);
+    if (airspeed > TUNABLES.MIN_SPEED && Math.abs(AoA) < TUNABLES.STALL_ANGLE) {
+      lift = TUNABLES.LIFT_COEF * airspeed * airspeed * Math.cos(AoA);
+      // lift acts perpendicular to velocity, in the plane of velocity and down
+      const dPerp = downDir.clone().sub(downDir.dot(velDir) * velDir);
+      if (dPerp.lengthSq() > 1e-6) liftDir.copy(dPerp).normalize();
+      else liftDir.copy(downDir).normalize();
+    }
+    // Stall: below min speed there is no lift -> nose drops
+    this.stall = airspeed < TUNABLES.MIN_SPEED;
+
+    // Drag: parasitic (v^2) + induced (L^2 / v^2)
+    let drag = TUNABLES.DRAG_PARASITIC * airspeed * airspeed;
+    if (airspeed > 0.001 && lift > 0) {
+      drag += TUNABLES.DRAG_INDUCED_K * lift * lift / airspeed;
+    }
+
+    // Airbrake: strong velocity decay, no attitude change
+    if (input.airbrake) {
+      const k = TUNABLES.AIRBRAKE_K;
+      vel.multiplyScalar(Math.exp(-k * dt));
+    }
+
+    // Thrust: along nose, modulated by throttle and afterburner
+    // throttle target: W -> full, S -> idle, otherwise hold
+    const throttleTarget = input.pitch > 0 ? 1 : (input.pitch < 0 ? 0 : this.throttle);
+    const kT = 6.0;
+    this.throttle += (throttleTarget - this.throttle) * Math.min(1, kT * dt);
+    this.throttle = Math.max(0, Math.min(1, this.throttle));
+
+    let boost = false;
+    if (input.afterburner && this.energy > TUNABLES.ENERGY_MIN) {
+      boost = true;
+    }
+    this.afterburnerOn = boost;
+
+    // Energy management: burn while boosting, regen otherwise
+    if (boost) this.energy = Math.max(0, this.energy - TUNABLES.ENERGY_BURN * dt);
+    else this.energy = Math.min(TUNABLES.ENERGY_MAX, this.energy + TUNABLES.ENERGY_REGEN * dt);
+
+    // Net acceleration (forces / mass)
+    const a = new THREE.Vector3();
+    const thrustAccel = TUNABLES.MAX_THRUST * this.throttle * (boost ? 1.4 : 1);
+    a.addScaledVector(nose, thrustAccel); // thrust along nose
+    if (lift > 0) a.addScaledVector(liftDir, lift / this.mass);
+    if (drag > 0 && airspeed > 0.001) a.addScaledVector(velDir, -drag / this.mass);
+    a.y -= this.gravity; // gravity (world down)
+
+    // integrate velocity + position
+    vel.addScaledVector(a, dt);
+    this.pos.addScaledVector(vel, dt);
+
+    // expose g-force for HUD / camera shake
+    const gForce = Math.min(9, Math.max(0.5, (Math.abs(a.x) + Math.abs(a.y) + Math.abs(a.z)) / this.gravity));
+    this.gLoad = gForce;
+  }
+
+  // -- controls -------------------------------------------------------------
+
+  updateControls(dt) {
+    const input = this.getInput();
+
+    // current g-force drives pitch authority for high-G turns
+    const g = this.gLoad;
+    const pitchGain = TUNABLES.PITCH_GAIN * (1 + Math.max(0, g - 1) * 1.5);
+
+    let pitchRate = 0;
+    if (input.pitch > 0) pitchRate = pitchGain;
+    else if (input.pitch < 0) pitchRate = -pitchGain;
+
+    // Stall: nose drops (pitch down tendency) when too slow
+    if (this.stall && input.pitch === 0) {
+      pitchRate = -TUNABLES.STALL_DROP;
+    }
+
+    let rollRate = 0;
+    if (input.roll > 0) rollRate = TUNABLES.ROLL_GAIN;
+    else if (input.roll < 0) rollRate = -TUNABLES.ROLL_GAIN;
+
+    // Roll leveling assist: drive roll toward the input target
+    if (this.assistRoll) {
+      const rollTarget = wrapAngle(input.roll * TUNABLES.MAX_ROLL);
+      const err = rollTarget - this.rollAngle;
+      rollRate = err * TUNABLES.ASSIST_BLEND;
+      if (input.roll !== 0) rollRate = input.roll * TUNABLES.ROLL_GAIN; // input overrides
+    }
+
+    let yawRate = 0;
+    if (input.yaw > 0) yawRate = TUNABLES.YAW_GAIN;
+    else if (input.yaw < 0) yawRate = -TUNABLES.YAW_GAIN;
+
+    // Apply rotations (body axes: x=right (pitch), y=down (roll), z=forward (yaw))
+    rotateAboutBodyAxis(this.quat, new THREE.Vector3(1, 0, 0), pitchRate * dt);
+    this.pitchAngle = wrapAngle(this.pitchAngle + pitchRate * dt);
+    rotateAboutBodyAxis(this.quat, new THREE.Vector3(0, 1, 0), rollRate * dt);
+    this.rollAngle = wrapAngle(this.rollAngle + rollRate * dt);
+    rotateAboutBodyAxis(this.quat, new THREE.Vector3(0, 0, 1), yawRate * dt);
+  }
+
+  // -- getters ---------------------------------------------------------------
+
+  get airspeed() { return this.vel.length(); }
+
+  get altitude() { return this.pos.y; }
+
+  get gForce() { return this.gLoad || 1; }
+}

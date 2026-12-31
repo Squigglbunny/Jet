@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JET — 3D Combat Prototype</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+    canvas { display: block; }
+    #hud { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; font-family: 'Monospace', 'Consolas', monospace; color: #d4a574; }
+    .hud-layer { position: absolute; }
+    .crosshair { top: 50%; left: 50%; transform: translate(-50%, -50%); }
+    .top-left { top: 20px; left: 20px; }
+    .top-right { top: 20px; right: 20px; text-align: right; }
+    .bottom-left { bottom: 20px; left: 20px; }
+    .bottom-center { bottom: 20px; left: 50%; transform: translateX(-50%); text-align: center; }
+    .hud-label { font-size: 10px; letter-spacing: 2px; opacity: 0.6; text-transform: uppercase; }
+    .hud-value { font-size: 22px; font-weight: bold; line-height: 1; }
+    .hud-value.small { font-size: 16px; }
+    .throttle-bar { width: 8px; height: 180px; background: rgba(20,20,30,0.7); border: 1px solid #3a3a4a; border-radius: 4px; overflow: hidden; position: relative; }
+    .throttle-fill { position: absolute; bottom: 0; width: 100%; background: linear-gradient(to top, #d4a574, #ff6b35); transition: height 0.05s; }
+    .throttle-ab { position: absolute; bottom: 40px; left: -6px; right: -6px; height: 2px; background: #ff3300; box-shadow: 0 0 6px #ff3300; display: none; }
+    .throttle-ab.active { display: block; }
+    .g-meter { font-size: 14px; letter-spacing: 1px; }
+    .g-meter .val { font-size: 28px; color: #ff6b35; }
+    .pitch-ladder { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 300px; height: 300px; pointer-events: none; }
+    .ladder-line { position: absolute; left: 50%; transform: translateX(-50%); white-space: nowrap; font-size: 11px; color: #d4a574; opacity: 0.7; }
+    .ladder-line.major { font-weight: bold; opacity: 1; color: #ffd4a0; }
+    .ladder-line.zero { color: #ff4444; text-shadow: 0 0 8px #ff4444; }
+    .warning { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 28px; font-weight: bold; color: #ff3300; text-shadow: 0 0 20px #ff3300; animation: pulse 0.5s infinite; display: none; }
+    .warning.show { display: block; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+    .missile-lock { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 80px; height: 80px; border: 2px solid #d4a574; border-radius: 50%; display: none; pointer-events: none; }
+    .missile-lock.locked { display: block; border-color: #ff3300; box-shadow: 0 0 20px #ff3300; animation: lockPulse 0.3s infinite; }
+    .missile-lock::before, .missile-lock::after { content: ''; position: absolute; background: currentColor; }
+    .missile-lock::before { top: -10px; left: 50%; width: 1px; height: 10px; transform: translateX(-50%); }
+    .missile-lock::after { bottom: -10px; left: 50%; width: 1px; height: 10px; transform: translateX(-50%); }
+    @keyframes lockPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
+    .crosshair-ring { width: 60px; height: 60px; border: 2px solid #d4a574; border-radius: 50%; position: relative; box-shadow: 0 0 10px rgba(212,165,116,0.5), inset 0 0 10px rgba(212,165,116,0.2); }
+    .crosshair-ring::before, .crosshair-ring::after { content: ''; position: absolute; background: #d4a574; }
+    .crosshair-ring::before { top: 50%; left: -15px; width: 15px; height: 1px; transform: translateY(-50%); }
+    .crosshair-ring::after { top: 50%; right: -15px; width: 15px; height: 1px; transform: translateY(-50%); }
+    .crosshair-inner { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 4px; height: 4px; background: #d4a574; border-radius: 50%; box-shadow: 0 0 6px #d4a574; }
+    .debug-readout { font-size: 11px; line-height: 1.6; opacity: 0.7; color: #8a8a9a; }
+    .debug-readout span { color: #d4a574; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div class="hud-layer crosshair">
+      <div class="crosshair-ring"><div class="crosshair-inner"></div></div>
+      <div class="missile-lock" id="missileLock"></div>
+    </div>
+    <div class="hud-layer top-left">
+      <div class="pitch-ladder" id="pitchLadder"></div>
+    </div>
+    <div class="hud-layer top-right">
+      <div class="hud-label">Altitude</div>
+      <div class="hud-value" id="altitude">0</div>
+      <div class="hud-label" style="margin-top: 16px;">Airspeed</div>
+      <div class="hud-value" id="airspeed">0</div>
+      <div class="hud-label" style="margin-top: 16px;">Throttle</div>
+      <div class="throttle-bar" style="width: 80px; margin-left: auto;">
+        <div class="throttle-fill" id="throttleFill" style="height: 0%"></div>
+        <div class="throttle-ab" id="throttleAB"></div>
+      </div>
+    </div>
+    <div class="hud-layer bottom-left">
+      <div class="g-meter">G-FORCE <span class="val" id="gForce">1.0</span></div>
+      <div class="debug-readout" id="debugReadout" style="margin-top: 12px;"></div>
+    </div>
+    <div class="hud-layer bottom-center">
+      <div class="warning" id="stallWarning">STALL</div>
+    </div>
+  </div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
