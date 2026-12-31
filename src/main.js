@@ -38,14 +38,22 @@ const hud = new Hud();
 // Input
 // ---------------------------------------------------------------------------
 const keys = new Set();
-window.addEventListener('keydown', e => { keys.add(e.code); });
-window.addEventListener('keyup', e => { keys.delete(e.code); });
+let rPressed = false;
+window.addEventListener('keydown', e => {
+  if (e.code === 'ArrowUp' || e.code === 'ArrowDown') e.preventDefault();
+  keys.add(e.code);
+});
+window.addEventListener('keyup', e => {
+  keys.delete(e.code);
+  if (e.code === 'KeyR') rPressed = false;
+});
 
 function getInput() {
   return {
     pitch: keys.has('KeyW') ? 1 : (keys.has('KeyS') ? -1 : 0),
     roll: keys.has('KeyD') ? 1 : (keys.has('KeyA') ? -1 : 0),
     yaw: keys.has('KeyE') ? 1 : (keys.has('KeyQ') ? -1 : 0),
+    throttle: keys.has('ArrowUp') ? 1 : (keys.has('ArrowDown') ? -1 : 0),
     afterburner: keys.has('ShiftLeft') || keys.has('ShiftRight'),
     airbrake: keys.has('ControlLeft') || keys.has('ControlRight'),
     fireGun: keys.has('Space'),
@@ -100,11 +108,15 @@ function animate(time) {
   const dt = Math.min(0.05, (time - lastTime) / 1000);
   lastTime = time;
 
+  // edge-trigger R toggle: only toggle once per press
+  const toggleAssistNow = keys.has('KeyR') && !rPressed;
+  rPressed = keys.has('KeyR');
+
   const input = getInput();
   physics.update(dt, input);
 
-  // toggle roll assist with R
-  if (input.toggleAssist) {
+  // toggle roll assist with R (once per press)
+  if (toggleAssistNow) {
     physics.assistRoll = !physics.assistRoll;
   }
 

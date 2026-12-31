@@ -77,8 +77,8 @@ export class FlightPhysics {
 
   // -- input handling ------------------------------------------------------
 
-  setInput(pitch, roll, yaw, afterburner, airbrake) {
-    this._input = { pitch, roll, yaw, afterburner, airbrake };
+  setInput(pitch, roll, yaw, throttle, afterburner, airbrake) {
+    this._input = { pitch, roll, yaw, throttle, afterburner, airbrake };
   }
 
   getInput() {
@@ -89,7 +89,7 @@ export class FlightPhysics {
 
   update(dt, input) {
     dt = Math.min(dt, 0.05); // clamp for stability
-    this.setInput(input.pitch, input.roll, input.yaw, input.afterburner, input.airbrake);
+    this.setInput(input.pitch, input.roll, input.yaw, input.throttle, input.afterburner, input.airbrake);
     this.updateControls(dt);
 
     // --- aerodynamic state ------------------------------------------------
@@ -105,17 +105,24 @@ export class FlightPhysics {
     const cosA = Math.max(-1, Math.min(1, nose.dot(velDir)));
     const AoA = Math.acos(cosA);
 
-    // Lift: proportional to airspeed^2, zeroed beyond the stall angle
+    // Lift: proportional to airspeed^2, soft falloff past stall angle/speed
     let lift = 0;
     let liftDir = this._liftDir.set(0, 0, 1);
-    if (airspeed > TUNABLES.MIN_SPEED && Math.abs(AoA) < TUNABLES.STALL_ANGLE) {
-      lift = TUNABLES.LIFT_COEF * airspeed * airspeed * Math.cos(AoA);
+    // soft speed factor: full lift at/above MIN_SPEED, linear falloff below
+    const speedFactor = Math.min(1, airspeed / TUNABLES.MIN_SPEED);
+    // soft AoA factor: full lift under STALL_ANGLE, linear falloff for 0.4 rad beyond
+    let aoaFactor = 1;
+    if (Math.abs(AoA) > TUNABLES.STALL_ANGLE) {
+      aoaFactor = Math.max(0, 1 - (Math.abs(AoA) - TUNABLES.STALL_ANGLE) / 0.4);
+    }
+    if (speedFactor > 0 && aoaFactor > 0) {
+      lift = TUNABLES.LIFT_COEF * airspeed * airspeed * Math.cos(AoA) * speedFactor * aoaFactor;
       // lift acts perpendicular to velocity, in the plane of velocity and down
       const dPerp = downDir.clone().sub(downDir.dot(velDir) * velDir);
       if (dPerp.lengthSq() > 1e-6) liftDir.copy(dPerp).normalize();
       else liftDir.copy(downDir).normalize();
     }
-    // Stall: below min speed there is no lift -> nose drops
+    // Stall warning: below min speed (but partial lift still available)
     this.stall = airspeed < TUNABLES.MIN_SPEED;
 
     // Drag: parasitic (v^2) + induced (L^2 / v^2)
@@ -131,10 +138,12 @@ export class FlightPhysics {
     }
 
     // Thrust: along nose, modulated by throttle and afterburner
-    // throttle target: W -> full, S -> idle, otherwise hold
-    const throttleTarget = input.pitch > 0 ? 1 : (input.pitch < 0 ? 0 : this.throttle);
-    const kT = 6.0;
-    this.throttle += (throttleTarget - this.throttle) * Math.min(1, kT * dt);
+    // throttle: -1 = decrease, 0 = hold, 1 = increase (applied as rate)
+    if (input.throttle > 0) {
+      this.throttle += 0.6 * dt;
+    } else if (input.throttle < 0) {
+      this.throttle -= 0.6 * dt;
+    }
     this.throttle = Math.max(0, Math.min(1, this.throttle));
 
     let boost = false;
@@ -186,17 +195,24 @@ export class FlightPhysics {
     if (input.roll > 0) rollRate = TUNABLES.ROLL_GAIN;
     else if (input.roll < 0) rollRate = -TUNABLES.ROLL_GAIN;
 
-    // Roll leveling assist: drive roll toward the input target
-    if (this.assistRoll) {
-      const rollTarget = wrapAngle(input.roll * TUNABLES.MAX_ROLL);
-      const err = rollTarget - this.rollAngle;
-      rollRate = err * TUNABLES.ASSIST_BLEND;
-      if (input.roll !== 0) rollRate = input.roll * TUNABLES.ROLL_GAIN; // input overrides
+    // Roll leveling assist: gently level LARGE banks only, and only when
+    // hands off roll. Banks within the deadband persist, so turns can
+    // be held instead of the assist constantly fighting the player.
+    if (this.assistRoll && input.roll === 0) {
+      const deadband = 0.15; // rad — banks under ~9° are left alone
+      if (Math.abs(this.rollAngle) > deadband) {
+        rollRate = -Math.sign(this.rollAngle) * TUNABLES.ASSIST_BLEND * 0.4;
+      }
     }
 
     let yawRate = 0;
     if (input.yaw > 0) yawRate = TUNABLES.YAW_GAIN;
     else if (input.yaw < 0) yawRate = -TUNABLES.YAW_GAIN;
+
+    // Coordinated turn: bank angle naturally turns the nose (roll and yaw
+    // work together instead of fighting). Roll into a bank and the nose
+    // follows; Q/E yaw remains for fine alignment on target.
+    yawRate += Math.sin(this.rollAngle) * 0.5;
 
     // Apply rotations (body axes: x=right (pitch), y=down (roll), z=forward (yaw))
     rotateAboutBodyAxis(this.quat, new THREE.Vector3(1, 0, 0), pitchRate * dt);
